@@ -385,7 +385,8 @@ let appState = {
   clauses: [],   // {num, title, content, included, units}
   execution: '',
   oathBlock: '',
-  editingClauseIdx: -1,  // -1 = list mode
+  oathUnits: [],
+  editingClauseIdx: -1,  // -1 = list mode, -99 = oath block
 };
 
 // =====================================================================
@@ -430,56 +431,69 @@ function hasEdits() {
 }
 
 // =====================================================================
-// PARSE SUB-CLAUSE UNITS FROM HTML
-// (returns flat array of all .sub-clause-text cells in document order)
+// PARSE EDITABLE UNITS FROM HTML
+// Picks up: (1) p.legal-text not inside a table  (2) td.sub-clause-text cells
+// Both types are returned in a flat ordered array.
 // =====================================================================
 function parseClauseUnits(html) {
   const wrap = document.createElement('div');
   wrap.innerHTML = html;
   const units = [];
-  const textCells = wrap.querySelectorAll('td.sub-clause-text');
-  textCells.forEach(cell => {
+
+  // Intro paragraphs (p.legal-text not nested inside a table)
+  wrap.querySelectorAll('p.legal-text').forEach(p => {
+    if (!p.closest('table')) {
+      units.push({ num: '¶', text: p.textContent.trim(), hasNested: false, type: 'intro' });
+    }
+  });
+
+  // Sub-clause cells
+  wrap.querySelectorAll('td.sub-clause-text').forEach(cell => {
     const row = cell.closest('tr');
     const numCell = row ? row.querySelector('td:first-child') : null;
     const num = numCell ? numCell.textContent.trim() : '—';
-    // extract direct text (not nested table text)
     let text = '';
     cell.childNodes.forEach(node => {
       if (node.nodeType === 3) text += node.textContent;
       else if (node.nodeType === 1 && node.tagName !== 'TABLE') text += node.textContent;
     });
-    units.push({
-      num,
-      text: text.trim(),
-      hasNested: !!cell.querySelector('table'),
-    });
+    units.push({ num, text: text.trim(), hasNested: !!cell.querySelector('table'), type: 'cell' });
   });
+
   return units;
 }
 
 // =====================================================================
-// REBUILD CLAUSE HTML FROM EDITED UNITS
+// REBUILD HTML FROM EDITED UNITS
 // =====================================================================
 function rebuildClauseHtml(originalHtml, units) {
   const wrap = document.createElement('div');
   wrap.innerHTML = originalHtml;
+
+  const introParagraphs = Array.from(wrap.querySelectorAll('p.legal-text')).filter(p => !p.closest('table'));
   const textCells = wrap.querySelectorAll('td.sub-clause-text');
-  textCells.forEach((cell, idx) => {
-    if (idx >= units.length) return;
-    const newText = units[idx].text;
-    const nestedTable = cell.querySelector('table');
-    // Remove all non-table children
-    const toRemove = [];
-    cell.childNodes.forEach(node => {
-      if (node.nodeType !== 1 || node.tagName !== 'TABLE') toRemove.push(node);
-    });
-    toRemove.forEach(n => n.remove());
-    // Create safe HTML from plain text
-    const span = document.createElement('span');
-    span.innerHTML = textToSafeHtml(newText);
-    if (nestedTable) cell.insertBefore(span, nestedTable);
-    else cell.appendChild(span);
+
+  let introIdx = 0, cellIdx = 0;
+  units.forEach(unit => {
+    if (unit.type === 'intro') {
+      const p = introParagraphs[introIdx++];
+      if (p) p.innerHTML = textToSafeHtml(unit.text);
+    } else {
+      const cell = textCells[cellIdx++];
+      if (!cell) return;
+      const nestedTable = cell.querySelector('table');
+      const toRemove = [];
+      cell.childNodes.forEach(n => {
+        if (n.nodeType !== 1 || n.tagName !== 'TABLE') toRemove.push(n);
+      });
+      toRemove.forEach(n => n.remove());
+      const span = document.createElement('span');
+      span.innerHTML = textToSafeHtml(unit.text);
+      if (nestedTable) cell.insertBefore(span, nestedTable);
+      else cell.appendChild(span);
+    }
   });
+
   return wrap.innerHTML;
 }
 
@@ -526,10 +540,12 @@ function loadVariant(key) {
 
   if (appState.isNetWorth) {
     appState.oathBlock = doc.oath_block_html || '';
+    appState.oathUnits = parseClauseUnits(appState.oathBlock);
     appState.preamble = '';
     appState.execution = '';
     appState.clauses = [];
   } else {
+    appState.oathUnits = [];
     appState.preamble  = doc.preamble_html || '';
     appState.execution = doc.execution_html || '';
     appState.oathBlock = '';
@@ -618,23 +634,47 @@ function renderNavigator() {
   list.innerHTML = '';
 
   if (appState.isNetWorth) {
-    list.appendChild(makeStaticNavItem('Oath Document', '≡', false));
+    list.appendChild(makeOathNavItem());
     return;
   }
 
-  list.appendChild(makeStaticNavItem('Preamble (parties & recitals)', 'P', false));
+  list.appendChild(makeStaticNavItem('Preamble (parties & recitals)', 'P'));
   appState.clauses.forEach((c, i) => list.appendChild(makeClauseNavItem(i)));
-  list.appendChild(makeStaticNavItem('Execution / signature block', 'E', false));
+  list.appendChild(makeStaticNavItem('Execution / signature block', 'E'));
 }
 
-function makeStaticNavItem(label, badge, italic) {
+function makeStaticNavItem(label, badge) {
   const row = document.createElement('div');
   row.className = 'nav-item';
   row.innerHTML = `
     <span class="nav-num dim">${badge}</span>
-    <span class="nav-title${italic ? ' italic' : ''}">${label}</span>
-    <span style="font-size:10px;color:#ccc;">view only</span>
+    <span class="nav-title italic">${label}</span>
+    <span style="font-size:10px;color:#ccc;flex-shrink:0;">view only</span>
   `;
+  return row;
+}
+
+function makeOathNavItem() {
+  const row = document.createElement('div');
+  row.className = 'nav-item';
+
+  const badge = document.createElement('span');
+  badge.className = 'nav-num';
+  badge.textContent = '≡';
+  row.appendChild(badge);
+
+  const title = document.createElement('span');
+  title.className = 'nav-title';
+  title.textContent = 'Oath Document';
+  row.appendChild(title);
+
+  const editBtn = document.createElement('button');
+  editBtn.className = 'nav-edit-btn';
+  editBtn.textContent = '✏ Edit';
+  editBtn.title = 'Edit oath block text';
+  editBtn.addEventListener('click', e => { e.stopPropagation(); showOathEditor(); });
+  row.appendChild(editBtn);
+
   return row;
 }
 
@@ -668,7 +708,7 @@ function makeClauseNavItem(idx) {
   // Edit button
   const editBtn = document.createElement('button');
   editBtn.className = 'nav-edit-btn';
-  editBtn.textContent = 'Edit';
+  editBtn.textContent = '✏ Edit';
   editBtn.title = 'Edit clause text';
   editBtn.addEventListener('click', e => { e.stopPropagation(); showClauseEditor(idx); });
   row.appendChild(editBtn);
@@ -696,13 +736,22 @@ function showListMode() {
   });
 }
 
+function showOathEditor() {
+  appState.editingClauseIdx = -99;
+  document.getElementById('list-mode').style.display = 'none';
+  document.getElementById('edit-mode').style.display = 'flex';
+  document.getElementById('preview-toolbar').style.display = 'flex';
+  document.getElementById('edit-mode-heading').textContent = 'Edit: Oath Document';
+  buildOathEditorUI();
+}
+
 function showClauseEditor(idx) {
   appState.editingClauseIdx = idx;
   document.getElementById('list-mode').style.display = 'none';
   document.getElementById('edit-mode').style.display = 'flex';
   document.getElementById('preview-toolbar').style.display = 'flex';
 
-  // Scroll preview to this clause and highlight it
+  // Highlight clause in preview
   document.querySelectorAll('.clause-block.editing-highlight').forEach(el => {
     el.classList.remove('editing-highlight');
   });
@@ -814,14 +863,77 @@ function buildClauseEditorUI(idx) {
 }
 
 // =====================================================================
+// OATH EDITOR UI
+// =====================================================================
+function buildOathEditorUI() {
+  const container = document.getElementById('edit-mode-body');
+  container.innerHTML = '';
+
+  const hint = document.createElement('div');
+  hint.style.cssText = 'font-size:11px;color:#888;margin-bottom:12px;line-height:1.5;';
+  hint.innerHTML = 'Edit each field below. Use <code style="background:#f0ebff;padding:1px 4px;border-radius:2px;font-size:10px;">{Variable_Name}</code> for placeholders — they'll be auto-bolded in the export.';
+  container.appendChild(hint);
+
+  if (appState.oathUnits.length === 0) {
+    const msg = document.createElement('div');
+    msg.className = 'edit-no-units';
+    msg.textContent = 'No editable text found in the oath block.';
+    container.appendChild(msg);
+    return;
+  }
+
+  appState.oathUnits.forEach((unit, unitIdx) => {
+    const group = document.createElement('div');
+    group.className = 'edit-field-group';
+
+    const labelRow = document.createElement('div');
+    labelRow.className = 'edit-field-label';
+    const badge = document.createElement('span');
+    badge.style.cssText = 'background:#f0ebff;color:#5a27a6;border-radius:3px;padding:1px 6px;font-size:10px;';
+    badge.textContent = unit.num === '¶' ? 'Intro' : unit.num;
+    labelRow.appendChild(badge);
+    if (unit.hasNested) {
+      const note = document.createElement('span');
+      note.className = 'edit-field-sublabel';
+      note.textContent = 'Intro text (sub-items below are preserved)';
+      labelRow.appendChild(note);
+    }
+    group.appendChild(labelRow);
+
+    const ta = document.createElement('textarea');
+    ta.className = 'edit-subclause-textarea';
+    ta.value = unit.text;
+    ta.rows = Math.min(Math.max(2, Math.ceil(unit.text.length / 60)), 8);
+
+    ta.addEventListener('input', () => {
+      appState.oathUnits[unitIdx].text = ta.value;
+      scheduleOathPreviewUpdate();
+    });
+    group.appendChild(ta);
+    container.appendChild(group);
+  });
+}
+
+let oathDebounceTimer = null;
+function scheduleOathPreviewUpdate() {
+  clearTimeout(oathDebounceTimer);
+  oathDebounceTimer = setTimeout(applyOathEdits, 300);
+}
+
+function applyOathEdits() {
+  const originalHtml = CLAUSE_REPOSITORY.documents[appState.variantKey].oath_block_html;
+  appState.oathBlock = rebuildClauseHtml(originalHtml, appState.oathUnits);
+  const oathDiv = document.querySelector('[data-block="oath"]');
+  if (oathDiv) oathDiv.innerHTML = appState.oathBlock;
+}
+
+// =====================================================================
 // APPLY CLAUSE EDITS → REBUILD HTML → UPDATE PREVIEW
 // =====================================================================
 function applyClauseEdits(idx) {
   const c = appState.clauses[idx];
   const originalHtml = CLAUSE_REPOSITORY.documents[appState.variantKey].clauses[idx].content_html;
   c.content = rebuildClauseHtml(originalHtml, c.units);
-
-  // Update preview for this clause only (avoid full re-render)
   const contentDiv = document.querySelector('#clause-block-' + idx + ' [data-block="clause-content"]');
   if (contentDiv) contentDiv.innerHTML = c.content;
 }
