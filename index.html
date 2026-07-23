@@ -327,7 +327,7 @@ body {
     <!-- LIST MODE -->
     <div id="list-mode">
       <div id="renumber-warning">
-        <strong>Clauses renumbered.</strong> Sub-clause numbers inside the text (e.g. 6.1, 6.2) and cross-references are NOT auto-updated — please review them.
+        <strong>Numbering updated automatically.</strong> Clause and sub-clause numbers were recalculated. Cross-references written in the text (e.g. &ldquo;as specified in Clause 6&rdquo;) are NOT auto-updated — please review them.
         <button class="dismiss" id="btn-dismiss-warning">&#x2715;</button>
       </div>
       <div id="no-doc-msg">Select a family and variant above, then click <strong>Load Document</strong>.</div>
@@ -382,11 +382,12 @@ let appState = {
   doc: null,
   isNetWorth: false,
   preamble: '',
-  clauses: [],   // {num, title, content, included, units}
+  clauses: [],   // {num, title, content, origHtml, tokens, rawFallback, included}
   execution: '',
   oathBlock: '',
   oathUnits: [],
   editingClauseIdx: -1,  // -1 = list mode, -99 = oath block
+  dirty: false,          // true once any edit/add/remove/toggle happens
 };
 
 // =====================================================================
@@ -418,16 +419,7 @@ function textToSafeHtml(text) {
   return esc.replace(/\{([^}]+)\}/g, '<b>{$1}</b>');
 }
 function hasEdits() {
-  if (!appState.variantKey) return false;
-  const o = CLAUSE_REPOSITORY.documents[appState.variantKey];
-  for (let i = 0; i < appState.clauses.length; i++) {
-    const c = appState.clauses[i], oc = o.clauses[i];
-    if (!oc) return true;
-    if (c.title !== oc.title || !c.included) return true;
-    // compare rebuilt content vs original
-    if (c.content !== oc.content_html) return true;
-  }
-  return false;
+  return !!appState.dirty;
 }
 
 // =====================================================================
@@ -504,6 +496,281 @@ function rebuildClauseHtml(originalHtml, units) {
 }
 
 // =====================================================================
+// CLAUSE TOKEN ENGINE (automatic numbering) — injected verbatim
+// =====================================================================
+// =====================================================================
+// CLAUSE ENGINE — token-stream parse + render with automatic numbering
+// Designed to run in browser (real DOM) and under jsdom for testing.
+// Exposes: parseClauseTokens, renderClauseFromTokens, tokensText
+// `document` must be available in scope.
+// =====================================================================
+
+// (escHtml + textToSafeHtml are defined earlier in the page)
+
+const CELL_NUM_RE  = /^\s*\d+(?:\.\d+)+\.?\s*$/;
+const PARA_NUM_RE  = /^\s*(\d+(?:\.\d+)+)\s+([\s\S]*)$/;
+
+function directText(el) {
+  let t = '';
+  el.childNodes.forEach(n => {
+    if (n.nodeType === 3) t += n.textContent;
+    else if (n.nodeType === 1 && n.tagName !== 'TABLE') t += n.textContent;
+  });
+  return t.replace(/\s+/g, ' ').trim();
+}
+function fullText(el) { return el.textContent.replace(/\s+/g, ' ').trim(); }
+
+function directRows(table) {
+  // <tr> that belong to THIS table (not nested tables)
+  const rows = [];
+  table.querySelectorAll('tr').forEach(tr => {
+    if (tr.closest('table') === table) rows.push(tr);
+  });
+  return rows;
+}
+function directCells(tr) {
+  return Array.from(tr.children).filter(c => c.tagName === 'TD' || c.tagName === 'TH');
+}
+
+// Parse a child table (inside a sub-clause cell, or following a para sub-clause)
+// into a list of child tokens: {type:'sub',text} | {type:'def',term,text} | {type:'rawrow',html}
+function parseChildTable(table) {
+  const out = [];
+  directRows(table).forEach(tr => {
+    const tds = directCells(tr);
+    if (tds.length >= 2) {
+      const first = tds[0];
+      if (CELL_NUM_RE.test(first.textContent)) {
+        out.push({ type: 'sub', text: directText(tds[1]) });
+        return;
+      }
+      const style = (first.getAttribute('style') || '');
+      if (/font-weight:\s*bold/i.test(style) || first.querySelector('b')) {
+        out.push({ type: 'def', term: fullText(first), text: fullText(tds[1]) });
+        return;
+      }
+    }
+    out.push({ type: 'rawrow', html: tr.outerHTML });
+  });
+  return out;
+}
+
+// Parse a sub-clause-text cell into {text (before nested table), children, tail (after)}
+function parseSubCell(cell) {
+  let text = '', tail = '', children = [];
+  let seenTable = false;
+  cell.childNodes.forEach(n => {
+    if (n.nodeType === 1 && n.tagName === 'TABLE') {
+      if (!seenTable) { children = parseChildTable(n); seenTable = true; }
+      else { // second nested table — fold into children to avoid loss
+        children = children.concat(parseChildTable(n));
+      }
+    } else {
+      const t = (n.nodeType === 3 ? n.textContent : n.textContent);
+      if (!seenTable) text += t; else tail += t;
+    }
+  });
+  return {
+    text: text.replace(/\s+/g, ' ').trim(),
+    tail: tail.replace(/\s+/g, ' ').trim(),
+    children,
+  };
+}
+
+// Classify a top-level table
+function classifyTable(table) {
+  const rows = directRows(table);
+  let hasNumCell = false, hasDefRow = false, hasOther = false;
+  rows.forEach(tr => {
+    const tds = directCells(tr);
+    if (tds.length >= 2 && CELL_NUM_RE.test(tds[0].textContent)) { hasNumCell = true; return; }
+    if (tds.length >= 2) {
+      const style = tds[0].getAttribute('style') || '';
+      if (/font-weight:\s*bold/i.test(style) || tds[0].querySelector('b')) { hasDefRow = true; return; }
+    }
+    hasOther = true;
+  });
+  if (hasNumCell && !hasOther) return 'sub';
+  if (hasDefRow && !hasNumCell && !hasOther) return 'def';
+  return 'raw';
+}
+
+function parseClauseTokens(html) {
+  const wrap = document.createElement('div');
+  wrap.innerHTML = html;
+  const nodes = Array.from(wrap.childNodes);
+  const tokens = [];
+  let i = 0;
+
+  function nextElement(from) {
+    for (let k = from; k < nodes.length; k++) {
+      if (nodes[k].nodeType === 1) return k;
+      if (nodes[k].nodeType === 3 && nodes[k].textContent.trim()) return -1; // real text blocks lookahead
+    }
+    return -1;
+  }
+
+  while (i < nodes.length) {
+    const node = nodes[i];
+    if (node.nodeType === 3) {
+      if (node.textContent.trim()) tokens.push({ type: 'raw', html: escHtml(node.textContent) });
+      i++; continue;
+    }
+    if (node.nodeType !== 1) { i++; continue; }
+
+    const tag = node.tagName;
+    const cls = node.getAttribute('class') || '';
+
+    if (tag === 'P' && /legal-text/.test(cls)) {
+      const m = node.textContent.match(PARA_NUM_RE);
+      if (m) {
+        const sub = { type: 'sub', style: 'para', text: m[2].replace(/\s+/g, ' ').trim(), children: [] };
+        // consume the following table (children) if present
+        const k = nextElement(i + 1);
+        if (k !== -1 && nodes[k].tagName === 'TABLE') {
+          sub.children = parseChildTable(nodes[k]);
+          // mark consumed nodes between i+1..k as skipped
+          for (let z = i + 1; z <= k; z++) nodes[z] = { nodeType: 9 }; // sentinel: ignore
+        }
+        tokens.push(sub);
+        i++; continue;
+      }
+      tokens.push({ type: 'raw', html: node.outerHTML });
+      i++; continue;
+    }
+
+    if (tag === 'TABLE') {
+      const kind = classifyTable(node);
+      if (kind === 'sub') {
+        directRows(node).forEach(tr => {
+          const tds = directCells(tr);
+          const parsed = parseSubCell(tds[1]);
+          tokens.push({ type: 'sub', style: 'row', text: parsed.text, tail: parsed.tail, children: parsed.children });
+        });
+      } else if (kind === 'def') {
+        directRows(node).forEach(tr => {
+          const tds = directCells(tr);
+          tokens.push({ type: 'def', term: fullText(tds[0]), text: fullText(tds[1]) });
+        });
+      } else {
+        tokens.push({ type: 'raw', html: node.outerHTML });
+      }
+      i++; continue;
+    }
+
+    tokens.push({ type: 'raw', html: node.outerHTML });
+    i++;
+  }
+
+  return tokens;
+}
+
+// ---- RENDER ----
+function renderChildTable(children, parentNum) {
+  if (!children || !children.length) return '';
+  // numbered children
+  const numbered = children.filter(c => c.type === 'sub');
+  const defs = children.filter(c => c.type === 'def');
+  const rawrows = children.filter(c => c.type === 'rawrow');
+  let html = '';
+  if (numbered.length) {
+    html += '<table border="0" cellpadding="0" cellspacing="0" style="width: 100%; margin-top: 5px;">';
+    let j = 0;
+    children.forEach(c => {
+      if (c.type === 'sub') {
+        j++;
+        html += '<tr><td style="width: 35px; vertical-align: top;">' + parentNum + '.' + j +
+                '</td><td style="vertical-align: top; padding-bottom: 5px;">' + textToSafeHtml(c.text) + '</td></tr>';
+      } else if (c.type === 'rawrow') {
+        html += c.html;
+      }
+    });
+    html += '</table>';
+  }
+  if (defs.length) {
+    html += '<table border="0" cellpadding="0" cellspacing="0" style="width: 100%; border-spacing: 0 10px; margin-top: 8px;" class="legal-text">';
+    defs.forEach(d => {
+      html += '<tr><td style="width: 160px; font-weight: bold; vertical-align: top;">' + textToSafeHtml(d.term) +
+              '</td><td>' + textToSafeHtml(d.text) + '</td></tr>';
+    });
+    html += '</table>';
+  }
+  return html;
+}
+
+// state.C is clause render number. Returns {html, subCount}
+function renderClauseFromTokens(tokens, clauseNum) {
+  const C = clauseNum;
+  let sub = 0;
+  let html = '';
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (tok.type === 'raw') { html += tok.html; i++; continue; }
+    if (tok.type === 'def') {
+      // group consecutive top-level defs
+      const group = [];
+      while (i < tokens.length && tokens[i].type === 'def') { group.push(tokens[i]); i++; }
+      html += '<table border="0" cellpadding="0" cellspacing="0" style="width: 100%; border-spacing: 0 10px;" class="legal-text">';
+      group.forEach(d => {
+        html += '<tr><td style="width: 160px; font-weight: bold; vertical-align: top;">' + textToSafeHtml(d.term) +
+                '</td><td>' + textToSafeHtml(d.text) + '</td></tr>';
+      });
+      html += '</table>';
+      continue;
+    }
+    if (tok.type === 'sub') {
+      if (tok.style === 'para') {
+        sub++;
+        const num = C + '.' + sub;
+        html += '<p class="legal-text" style="margin-top: 10px; margin-bottom: 10px;">' + num + ' ' + textToSafeHtml(tok.text) + '</p>';
+        html += renderChildTable(tok.children, num);
+        i++; continue;
+      }
+      // group consecutive row subs into one table
+      const group = [];
+      while (i < tokens.length && tokens[i].type === 'sub' && tokens[i].style === 'row') { group.push(tokens[i]); i++; }
+      html += '<table border="0" cellpadding="0" cellspacing="0" style="width: 100%;" class="legal-text">';
+      group.forEach(s => {
+        sub++;
+        const num = C + '.' + sub;
+        const tailHtml = s.tail ? ' ' + textToSafeHtml(s.tail) : '';
+        html += '<tr><td class="sub-clause-num">' + num + '</td><td class="sub-clause-text">' +
+                textToSafeHtml(s.text) + renderChildTable(s.children, num) + tailHtml + '</td></tr>';
+      });
+      html += '</table>';
+      continue;
+    }
+    i++;
+  }
+  return html;
+}
+
+// Normalized text for round-trip verification
+function tokensText(tokens) {
+  return renderClauseFromTokens(tokens, 'X').replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+    .replace(/\s+/g, ' ').trim();
+}
+
+
+
+// Compare letters-only text of original HTML vs token round-trip (safety net)
+function tokenTextMatches(originalHtml, tokens, clauseNum) {
+  const d1 = document.createElement('div'); d1.innerHTML = originalHtml;
+  const d2 = document.createElement('div'); d2.innerHTML = renderClauseFromTokens(tokens, clauseNum);
+  const letters = s => s.toLowerCase().replace(/[^a-z]/g, '');
+  return letters(d1.textContent) === letters(d2.textContent);
+}
+
+// Integer render number for a clause (position among included clauses)
+function getRenderNumInt(idx) {
+  let n = 0;
+  for (let i = 0; i <= idx; i++) { if (appState.clauses[i].included) n++; }
+  return appState.clauses[idx].included ? n : n + 1;
+}
+
+// =====================================================================
 // SELECTOR
 // =====================================================================
 const familySelect  = document.getElementById('family-select');
@@ -555,15 +822,23 @@ function loadVariant(key) {
     appState.preamble  = doc.preamble_html || '';
     appState.execution = doc.execution_html || '';
     appState.oathBlock = '';
-    appState.clauses = doc.clauses.map(c => ({
-      num: c.num, title: c.title,
-      content: c.content_html,
-      baseHtml: c.content_html,
-      included: true,
-      units: parseClauseUnits(c.content_html),
-    }));
+    appState.clauses = doc.clauses.map(c => {
+      const tokens = parseClauseTokens(c.content_html);
+      // Safety: verify the token round-trip preserves the clause's text (letters only).
+      // If not, fall back to raw (view-only) so no legal text is ever lost.
+      const rawFallback = !tokenTextMatches(c.content_html, tokens, c.num);
+      return {
+        num: c.num, title: c.title,
+        content: c.content_html,
+        origHtml: c.content_html,
+        tokens: tokens,
+        rawFallback: rawFallback,
+        included: true,
+      };
+    });
   }
 
+  appState.dirty = false;
   hideRenumberWarning();
   renderPreview();
   renderNavigator();
@@ -614,7 +889,11 @@ function renderPreview() {
     const heading = document.createElement('div');
     heading.className = 'section-header';
     heading.id = 'clause-heading-' + i;
+    const numForClause = c.included ? (renderNum + 1) : (renderNum + 1);
     if (c.included) { renderNum++; heading.textContent = renderNum + '. ' + c.title; }
+
+    // Regenerate clause HTML with automatic numbering (unless raw fallback)
+    c.content = c.rawFallback ? c.origHtml : renderClauseFromTokens(c.tokens, numForClause);
 
     const content = document.createElement('div');
     content.innerHTML = c.content;
@@ -780,210 +1059,237 @@ function schedulePreviewUpdate(idx) {
   debounceTimer = setTimeout(() => applyClauseEdits(idx), 300);
 }
 
+function markDirty() { appState.dirty = true; }
+
+function focusLastTextarea() {
+  const container = document.getElementById('edit-mode-body');
+  container.scrollTop = container.scrollHeight;
+  const tas = container.querySelectorAll('textarea');
+  if (tas.length) tas[tas.length - 1].focus();
+}
+
+function refreshEditor(idx) {
+  buildClauseEditorUI(idx);
+  applyClauseEdits(idx);
+}
+
+// -- small UI builders --
+function makeSpacer() { const s = document.createElement('span'); s.style.flex = '1'; return s; }
+
+function makeAddBtn(label, fn) {
+  const b = document.createElement('button'); b.type = 'button'; b.textContent = label;
+  b.style.cssText = 'flex:1;padding:8px;background:#f0ebff;color:#5a27a6;border:1px dashed #9b59f5;border-radius:4px;font-size:12px;font-weight:600;cursor:pointer;font-family:inherit;';
+  b.addEventListener('mouseenter', () => b.style.background = '#e8dcff');
+  b.addEventListener('mouseleave', () => b.style.background = '#f0ebff');
+  b.addEventListener('click', fn);
+  return b;
+}
+function makeMiniBtn(label, fn) {
+  const b = document.createElement('button'); b.type = 'button'; b.textContent = label;
+  b.style.cssText = 'background:#f5f0ff;color:#7a4fc0;border:1px dashed #c9b0f0;border-radius:3px;padding:3px 8px;font-size:10px;cursor:pointer;font-family:inherit;';
+  b.addEventListener('click', fn);
+  return b;
+}
+function makeRemoveBtn(title, fn) {
+  const b = document.createElement('button'); b.type = 'button'; b.textContent = '✕';
+  b.title = title;
+  b.style.cssText = 'background:transparent;border:1px solid #e0d0f0;color:#999;border-radius:3px;padding:0 7px;font-size:11px;cursor:pointer;font-family:inherit;line-height:1.7;';
+  b.addEventListener('mouseenter', () => { b.style.background = '#fff0f0'; b.style.borderColor = '#e08080'; b.style.color = '#c00'; });
+  b.addEventListener('mouseleave', () => { b.style.background = 'transparent'; b.style.borderColor = '#e0d0f0'; b.style.color = '#999'; });
+  b.addEventListener('click', fn);
+  return b;
+}
+function autoTextarea(value, oninput) {
+  const ta = document.createElement('textarea');
+  ta.className = 'edit-subclause-textarea';
+  ta.value = value || '';
+  ta.rows = Math.min(Math.max(2, Math.ceil((value || '').length / 60)), 8);
+  ta.addEventListener('input', () => oninput(ta.value));
+  return ta;
+}
+
+// -- cards --
+function makeChildCard(idx, ti, ci, ch, num) {
+  const box = document.createElement('div');
+  box.style.cssText = 'margin:6px 0 6px 18px;padding:6px 0 6px 10px;border-left:2px solid #e8dcff;';
+  const row = document.createElement('div'); row.style.cssText = 'display:flex;align-items:center;gap:6px;margin-bottom:3px;';
+  const badge = document.createElement('span');
+  badge.style.cssText = 'background:#e8dcff;color:#5a27a6;border-radius:3px;padding:0 6px;font-size:9px;font-weight:700;';
+  badge.textContent = num;
+  row.appendChild(badge); row.appendChild(makeSpacer());
+  row.appendChild(makeRemoveBtn('Remove ' + num, () => removeChild(idx, ti, ci)));
+  box.appendChild(row);
+  box.appendChild(autoTextarea(ch.text, v => { ch.text = v; markDirty(); schedulePreviewUpdate(idx); }));
+  return box;
+}
+function makeChildDefCard(idx, ti, ci, ch) {
+  const box = document.createElement('div');
+  box.style.cssText = 'margin:6px 0 6px 18px;padding:6px 0 6px 10px;border-left:2px solid #e8dcff;';
+  const row = document.createElement('div'); row.style.cssText = 'display:flex;align-items:center;gap:6px;margin-bottom:3px;';
+  const badge = document.createElement('span');
+  badge.style.cssText = 'background:#e8dcff;color:#5a27a6;border-radius:3px;padding:0 6px;font-size:9px;font-weight:700;';
+  badge.textContent = 'def';
+  row.appendChild(badge); row.appendChild(makeSpacer());
+  row.appendChild(makeRemoveBtn('Remove definition', () => removeChild(idx, ti, ci)));
+  box.appendChild(row);
+  const term = document.createElement('input');
+  term.type = 'text'; term.className = 'edit-title-input'; term.style.marginBottom = '4px';
+  term.value = ch.term || ''; term.placeholder = 'Term';
+  term.addEventListener('input', () => { ch.term = term.value; markDirty(); schedulePreviewUpdate(idx); });
+  box.appendChild(term);
+  box.appendChild(autoTextarea(ch.text, v => { ch.text = v; markDirty(); schedulePreviewUpdate(idx); }));
+  return box;
+}
+function makeSubCard(idx, ti, tok, num) {
+  const group = document.createElement('div'); group.className = 'edit-field-group';
+  const labelRow = document.createElement('div'); labelRow.className = 'edit-field-label';
+  labelRow.style.cssText = 'display:flex;align-items:center;gap:6px;';
+  const badge = document.createElement('span');
+  badge.style.cssText = 'background:#5a27a6;color:#fff;border-radius:3px;padding:1px 7px;font-size:10px;font-weight:700;';
+  badge.textContent = num;
+  labelRow.appendChild(badge); labelRow.appendChild(makeSpacer());
+  labelRow.appendChild(makeRemoveBtn('Remove sub-clause ' + num, () => removeToken(idx, ti)));
+  group.appendChild(labelRow);
+
+  group.appendChild(autoTextarea(tok.text, v => { tok.text = v; markDirty(); schedulePreviewUpdate(idx); }));
+
+  let child = 0;
+  (tok.children || []).forEach((ch, ci) => {
+    if (ch.type === 'sub') { child++; group.appendChild(makeChildCard(idx, ti, ci, ch, num + '.' + child)); }
+    else if (ch.type === 'def') { group.appendChild(makeChildDefCard(idx, ti, ci, ch)); }
+    else {
+      const n = document.createElement('div');
+      n.style.cssText = 'font-size:10px;color:#bbb;font-style:italic;margin:4px 0 4px 18px;';
+      n.textContent = '• preserved row';
+      group.appendChild(n);
+    }
+  });
+
+  if (tok.tail !== undefined && tok.tail !== '') {
+    const tl = document.createElement('div'); tl.style.cssText = 'margin-top:6px;';
+    const tlab = document.createElement('div'); tlab.className = 'edit-field-sublabel';
+    tlab.style.marginBottom = '3px'; tlab.textContent = '…continued text (after the list above)';
+    tl.appendChild(tlab);
+    tl.appendChild(autoTextarea(tok.tail, v => { tok.tail = v; markDirty(); schedulePreviewUpdate(idx); }));
+    group.appendChild(tl);
+  }
+
+  const nrow = document.createElement('div'); nrow.style.cssText = 'display:flex;gap:6px;margin-top:8px;margin-left:18px;';
+  nrow.appendChild(makeMiniBtn('+ nested item', () => addChild(idx, ti, 'sub')));
+  nrow.appendChild(makeMiniBtn('+ definition', () => addChild(idx, ti, 'def')));
+  group.appendChild(nrow);
+  return group;
+}
+function makeDefCard(idx, ti, tok) {
+  const group = document.createElement('div'); group.className = 'edit-field-group';
+  const labelRow = document.createElement('div'); labelRow.className = 'edit-field-label';
+  labelRow.style.cssText = 'display:flex;align-items:center;gap:6px;';
+  const badge = document.createElement('span');
+  badge.style.cssText = 'background:#efe7ff;color:#5a27a6;border-radius:3px;padding:1px 7px;font-size:10px;font-weight:700;';
+  badge.textContent = 'Definition';
+  labelRow.appendChild(badge); labelRow.appendChild(makeSpacer());
+  labelRow.appendChild(makeRemoveBtn('Remove definition', () => removeToken(idx, ti)));
+  group.appendChild(labelRow);
+  const term = document.createElement('input');
+  term.type = 'text'; term.className = 'edit-title-input'; term.style.marginBottom = '4px';
+  term.value = tok.term || ''; term.placeholder = 'Term (e.g. "Borrower")';
+  term.addEventListener('input', () => { tok.term = term.value; markDirty(); schedulePreviewUpdate(idx); });
+  group.appendChild(term);
+  group.appendChild(autoTextarea(tok.text, v => { tok.text = v; markDirty(); schedulePreviewUpdate(idx); }));
+  return group;
+}
+
 function buildClauseEditorUI(idx) {
   const c = appState.clauses[idx];
   const container = document.getElementById('edit-mode-body');
   container.innerHTML = '';
+  const C = getRenderNumInt(idx);
+  const cnumLabel = c.included ? C : '–';
+  document.getElementById('edit-mode-heading').textContent = 'Clause ' + cnumLabel + ': ' + c.title;
 
-  const renderN = getRenderNum(idx);
-  document.getElementById('edit-mode-heading').textContent =
-    'Clause ' + renderN + ': ' + c.title;
-
-  // --- Clause Title ---
+  // Title
   const titleGroup = document.createElement('div');
   titleGroup.className = 'edit-field-group';
   titleGroup.innerHTML = '<div class="edit-field-label">Clause Title <span class="edit-field-sublabel">Heading shown in document</span></div>';
   const titleInput = document.createElement('input');
-  titleInput.type = 'text';
-  titleInput.className = 'edit-title-input';
-  titleInput.value = c.title;
-  titleInput.placeholder = 'Clause heading...';
+  titleInput.type = 'text'; titleInput.className = 'edit-title-input';
+  titleInput.value = c.title; titleInput.placeholder = 'Clause heading...';
   titleInput.addEventListener('input', () => {
-    appState.clauses[idx].title = titleInput.value;
-    // update navigator
+    c.title = titleInput.value; markDirty();
     const navTitle = document.getElementById('nav-title-' + idx);
     if (navTitle) navTitle.textContent = titleInput.value;
-    // update preview heading
     const h = document.getElementById('clause-heading-' + idx);
-    if (h) {
-      let n = 0;
-      for (let i = 0; i <= idx; i++) { if (appState.clauses[i].included) n++; }
-      if (appState.clauses[idx].included) h.textContent = n + '. ' + titleInput.value;
-    }
-    document.getElementById('edit-mode-heading').textContent =
-      'Clause ' + getRenderNum(idx) + ': ' + titleInput.value;
+    if (h && c.included) h.textContent = C + '. ' + titleInput.value;
+    document.getElementById('edit-mode-heading').textContent = 'Clause ' + cnumLabel + ': ' + titleInput.value;
   });
   titleGroup.appendChild(titleInput);
   container.appendChild(titleGroup);
 
-  // --- Separator ---
-  const sep = document.createElement('hr');
-  sep.className = 'edit-section-sep';
+  const sep = document.createElement('hr'); sep.className = 'edit-section-sep';
   container.appendChild(sep);
 
-  if (c.units.length === 0) {
-    const msg = document.createElement('div');
-    msg.className = 'edit-no-units';
-    msg.textContent = 'No editable sub-clauses found in this section. The content is view-only.';
+  if (c.rawFallback) {
+    const msg = document.createElement('div'); msg.className = 'edit-no-units';
+    msg.innerHTML = 'This clause uses a special layout and is shown as <b>view-only</b> to protect its formatting. You can still include/exclude it from the navigator.';
     container.appendChild(msg);
     return;
   }
 
-  // Hint
   const hint = document.createElement('div');
   hint.style.cssText = 'font-size:11px;color:#888;margin-bottom:10px;line-height:1.5;';
-  hint.innerHTML = 'Edit each sub-clause below. Use <code style="background:#f0ebff;padding:1px 4px;border-radius:2px;font-size:10px;">{Variable_Name}</code> for placeholders — these will be auto-bolded in the export.';
+  hint.innerHTML = 'Numbers update automatically. Use <code style="background:#f0ebff;padding:1px 4px;border-radius:2px;font-size:10px;">{Variable_Name}</code> for placeholders — auto-bolded on export.';
   container.appendChild(hint);
 
-  // --- Sub-clause textareas ---
-  c.units.forEach((unit, unitIdx) => {
-    const group = document.createElement('div');
-    group.className = 'edit-field-group';
-    group.style.cssText = 'position:relative;';
-
-    const labelRow = document.createElement('div');
-    labelRow.className = 'edit-field-label';
-    labelRow.style.cssText = 'display:flex;align-items:center;gap:6px;';
-
-    // Editable number badge
-    const numInput = document.createElement('input');
-    numInput.type = 'text';
-    numInput.value = unit.num || '';
-    numInput.placeholder = '#';
-    numInput.style.cssText = 'background:#f0ebff;color:#5a27a6;border:1px solid #d8c8ff;border-radius:3px;padding:1px 5px;font-size:10px;font-weight:600;width:52px;font-family:inherit;';
-    numInput.title = 'Sub-clause number (editable)';
-    numInput.addEventListener('input', () => {
-      appState.clauses[idx].units[unitIdx].num = numInput.value;
-      schedulePreviewUpdate(idx);
-    });
-    labelRow.appendChild(numInput);
-
-    if (unit.hasNested) {
-      const note = document.createElement('span');
-      note.className = 'edit-field-sublabel';
-      note.textContent = 'Intro text (sub-items preserved below)';
-      labelRow.appendChild(note);
+  let sub = 0;
+  c.tokens.forEach((tok, ti) => {
+    if (tok.type === 'raw') {
+      const note = document.createElement('div');
+      note.style.cssText = 'font-size:10px;color:#bbb;font-style:italic;margin:6px 0;padding:5px 8px;background:#fafafa;border:1px dashed #eee;border-radius:4px;';
+      note.textContent = '• Fixed block (heading/address) — preserved as-is';
+      container.appendChild(note);
+    } else if (tok.type === 'def') {
+      container.appendChild(makeDefCard(idx, ti, tok));
+    } else if (tok.type === 'sub') {
+      sub++;
+      container.appendChild(makeSubCard(idx, ti, tok, C + '.' + sub));
     }
-
-    // Remove button
-    const removeBtn = document.createElement('button');
-    removeBtn.type = 'button';
-    removeBtn.textContent = '✕ Remove';
-    removeBtn.style.cssText = 'margin-left:auto;background:transparent;border:1px solid #e0d0f0;color:#999;border-radius:3px;padding:1px 7px;font-size:10px;cursor:pointer;font-family:inherit;';
-    removeBtn.title = 'Remove this sub-clause';
-    removeBtn.addEventListener('mouseenter', () => { removeBtn.style.background='#fff0f0'; removeBtn.style.borderColor='#e08080'; removeBtn.style.color='#c00'; });
-    removeBtn.addEventListener('mouseleave', () => { removeBtn.style.background='transparent'; removeBtn.style.borderColor='#e0d0f0'; removeBtn.style.color='#999'; });
-    removeBtn.addEventListener('click', () => removeUnit(idx, unitIdx));
-    labelRow.appendChild(removeBtn);
-
-    group.appendChild(labelRow);
-
-    const ta = document.createElement('textarea');
-    ta.className = 'edit-subclause-textarea';
-    ta.value = unit.text;
-    ta.rows = Math.min(Math.max(2, Math.ceil(unit.text.length / 60)), 8);
-    ta.dataset.unitIdx = String(unitIdx);
-
-    ta.addEventListener('input', () => {
-      appState.clauses[idx].units[unitIdx].text = ta.value;
-      schedulePreviewUpdate(idx);
-    });
-    group.appendChild(ta);
-    container.appendChild(group);
   });
 
-  // --- Add sub-clause button ---
-  const addBtn = document.createElement('button');
-  addBtn.type = 'button';
-  addBtn.textContent = '+ Add sub-clause';
-  addBtn.style.cssText = 'margin-top:12px;width:100%;padding:8px;background:#f0ebff;color:#5a27a6;border:1px dashed #9b59f5;border-radius:4px;font-size:12px;font-weight:600;cursor:pointer;font-family:inherit;';
-  addBtn.addEventListener('mouseenter', () => { addBtn.style.background='#e8dcff'; });
-  addBtn.addEventListener('mouseleave', () => { addBtn.style.background='#f0ebff'; });
-  addBtn.addEventListener('click', () => addUnit(idx));
-  container.appendChild(addBtn);
+  const addRow = document.createElement('div');
+  addRow.style.cssText = 'display:flex;gap:8px;margin-top:14px;';
+  addRow.appendChild(makeAddBtn('+ Add sub-clause', () => addSubClause(idx)));
+  addRow.appendChild(makeAddBtn('+ Add definition', () => addDef(idx)));
+  container.appendChild(addRow);
 }
 
-// =====================================================================
-// REMOVE / ADD UNIT
-// =====================================================================
-function removeUnit(idx, unitIdx) {
-  const c = appState.clauses[idx];
-  const unit = c.units[unitIdx];
-
-  // Sync current text edits into baseHtml before structural change
-  applyClauseEdits(idx);
-
-  // Remove the corresponding HTML element from baseHtml
-  const wrap = document.createElement('div');
-  wrap.innerHTML = c.content;
-
-  if (unit.type === 'intro') {
-    const introIdx = c.units.slice(0, unitIdx).filter(u => u.type === 'intro').length;
-    const paras = Array.from(wrap.querySelectorAll('p.legal-text')).filter(p => !p.closest('table'));
-    if (paras[introIdx]) paras[introIdx].remove();
-  } else {
-    const cellIdx = c.units.slice(0, unitIdx).filter(u => u.type === 'cell').length;
-    const cells = Array.from(wrap.querySelectorAll('td.sub-clause-text'));
-    if (cells[cellIdx]) cells[cellIdx].closest('tr').remove();
-  }
-
-  c.baseHtml = wrap.innerHTML;
-  c.units.splice(unitIdx, 1);
-  c.content = c.baseHtml;
-
-  buildClauseEditorUI(idx);
-  // Update preview immediately
-  const contentDiv = document.querySelector('#clause-block-' + idx + ' [data-block="clause-content"]');
-  if (contentDiv) contentDiv.innerHTML = c.content;
+// -- token operations --
+function removeToken(idx, ti) {
+  appState.clauses[idx].tokens.splice(ti, 1);
+  markDirty(); refreshEditor(idx);
 }
-
-function addUnit(idx) {
+function removeChild(idx, ti, ci) {
+  appState.clauses[idx].tokens[ti].children.splice(ci, 1);
+  markDirty(); refreshEditor(idx);
+}
+function addChild(idx, ti, kind) {
+  const tok = appState.clauses[idx].tokens[ti];
+  if (!tok.children) tok.children = [];
+  tok.children.push(kind === 'def' ? { type: 'def', term: '', text: '' } : { type: 'sub', text: '' });
+  markDirty(); refreshEditor(idx); focusLastTextarea();
+}
+function addSubClause(idx) {
   const c = appState.clauses[idx];
-
-  // Sync current edits into baseHtml
-  applyClauseEdits(idx);
-
-  const wrap = document.createElement('div');
-  wrap.innerHTML = c.content;
-
-  // Find a table that has sub-clause-text cells
-  let targetTable = null;
-  wrap.querySelectorAll('table').forEach(t => {
-    if (!targetTable && t.querySelector('td.sub-clause-text')) targetTable = t;
-  });
-
-  let newNum = '';
-  if (targetTable) {
-    // Append a new row styled like existing rows
-    const existingRows = targetTable.querySelectorAll('tr');
-    const lastRow = existingRows[existingRows.length - 1];
-    const tr = document.createElement('tr');
-    // Copy row style from last row if present
-    if (lastRow) tr.className = lastRow.className;
-    const tdNum = document.createElement('td');
-    tdNum.className = 'sub-clause-num';
-    const tdText = document.createElement('td');
-    tdText.className = 'sub-clause-text';
-    tr.appendChild(tdNum); tr.appendChild(tdText);
-    targetTable.appendChild(tr);
-  } else {
-    // No table — add a new p.legal-text
-    const p = document.createElement('p');
-    p.className = 'legal-text';
-    wrap.appendChild(p);
-  }
-
-  c.baseHtml = wrap.innerHTML;
-  c.units.push({ num: newNum, text: '', hasNested: false, type: targetTable ? 'cell' : 'intro' });
-  c.content = c.baseHtml;
-
-  buildClauseEditorUI(idx);
-  // Scroll to bottom of editor so the new textarea is visible
-  const container = document.getElementById('edit-mode-body');
-  container.scrollTop = container.scrollHeight;
-  // Focus the new textarea
-  const textareas = container.querySelectorAll('textarea');
-  if (textareas.length) textareas[textareas.length - 1].focus();
+  let at = c.tokens.length;
+  for (let i = c.tokens.length - 1; i >= 0; i--) { if (c.tokens[i].type === 'sub') { at = i + 1; break; } }
+  c.tokens.splice(at, 0, { type: 'sub', style: 'row', text: '', tail: '', children: [] });
+  markDirty(); refreshEditor(idx); focusLastTextarea();
+}
+function addDef(idx) {
+  const c = appState.clauses[idx];
+  let at = c.tokens.length;
+  for (let i = c.tokens.length - 1; i >= 0; i--) { if (c.tokens[i].type === 'def') { at = i + 1; break; } }
+  c.tokens.splice(at, 0, { type: 'def', term: '', text: '' });
+  markDirty(); refreshEditor(idx); focusLastTextarea();
 }
 
 // =====================================================================
@@ -1056,7 +1362,9 @@ function applyOathEdits() {
 // =====================================================================
 function applyClauseEdits(idx) {
   const c = appState.clauses[idx];
-  c.content = rebuildClauseHtml(c.baseHtml, c.units);
+  if (c.rawFallback) return;
+  const C = getRenderNumInt(idx);
+  c.content = renderClauseFromTokens(c.tokens, C);
   const contentDiv = document.querySelector('#clause-block-' + idx + ' [data-block="clause-content"]');
   if (contentDiv) contentDiv.innerHTML = c.content;
 }
@@ -1080,7 +1388,9 @@ function toggleClause(idx) {
     toggle.className = 'toggle-btn ' + (appState.clauses[idx].included ? 'included' : 'excluded');
     toggle.title = appState.clauses[idx].included ? 'Click to exclude' : 'Click to include';
   }
+  markDirty();
   refreshAllNumbers();
+  renderPreview();       // regenerate every clause so sub-clause numbers cascade
   showRenumberWarning();
 }
 
@@ -1170,7 +1480,7 @@ function exportHTML() {
       if (!c.included) return;
       n++;
       body += '<div class="section-header">' + n + '. ' + escHtml(c.title) + '</div>';
-      body += c.content;
+      body += c.rawFallback ? c.origHtml : renderClauseFromTokens(c.tokens, n);
     });
     body += appState.execution;
   }
