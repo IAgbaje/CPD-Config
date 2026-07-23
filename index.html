@@ -825,7 +825,7 @@ function buildClauseEditorUI(idx) {
   // Hint
   const hint = document.createElement('div');
   hint.style.cssText = 'font-size:11px;color:#888;margin-bottom:10px;line-height:1.5;';
-  hint.innerHTML = 'Edit each sub-clause below. Use <code style="background:#f0ebff;padding:1px 4px;border-radius:2px;font-size:10px;">{Variable_Name}</code> for placeholders — they'll be auto-bolded in the export.';
+  hint.innerHTML = 'Edit each sub-clause below. Use <code style="background:#f0ebff;padding:1px 4px;border-radius:2px;font-size:10px;">{Variable_Name}</code> for placeholders — these will be auto-bolded in the export.';
   container.appendChild(hint);
 
   // --- Sub-clause textareas ---
@@ -871,7 +871,7 @@ function buildOathEditorUI() {
 
   const hint = document.createElement('div');
   hint.style.cssText = 'font-size:11px;color:#888;margin-bottom:12px;line-height:1.5;';
-  hint.innerHTML = 'Edit each field below. Use <code style="background:#f0ebff;padding:1px 4px;border-radius:2px;font-size:10px;">{Variable_Name}</code> for placeholders — they'll be auto-bolded in the export.';
+  hint.innerHTML = 'Edit each field below. Use <code style="background:#f0ebff;padding:1px 4px;border-radius:2px;font-size:10px;">{Variable_Name}</code> for placeholders — these will be auto-bolded in the export.';
   container.appendChild(hint);
 
   if (appState.oathUnits.length === 0) {
