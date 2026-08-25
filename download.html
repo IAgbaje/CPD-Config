@@ -163,7 +163,7 @@
 
       var target = detectPlatform();
 
-      window.location.replace(target);
+      window.location.href = target;
 
       setTimeout(function () {
         document.getElementById("fallback").classList.add("visible");
