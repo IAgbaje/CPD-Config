@@ -689,7 +689,12 @@
         var desktopView = document.getElementById("desktop-view");
         desktopView.classList.add("visible");
 
-        var pageUrl = window.location.href.split('#')[0];
+        // Placeholder production URL for this page — update once the real
+        // hosting domain/path is finalized. This is what gets encoded into
+        // the QR code and the copy-link button, so it must always be a real,
+        // reachable URL (never window.location.href, which breaks for
+        // file:// or any non-production host).
+        var pageUrl = "https://business.zedvance.com/download.html";
 
         var linkBox = document.getElementById("link-box");
         linkBox.textContent = pageUrl;
