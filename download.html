@@ -689,12 +689,14 @@
         var desktopView = document.getElementById("desktop-view");
         desktopView.classList.add("visible");
 
-        // Placeholder production URL for this page — update once the real
-        // hosting domain/path is finalized. This is what gets encoded into
-        // the QR code and the copy-link button, so it must always be a real,
+        // Placeholder test URL — renders this exact file straight out of the
+        // CPD-Config repo via htmlpreview.github.io (no separate hosting
+        // needed). Swap this for the real business.zedvance.com URL once
+        // that domain is available. This is what gets encoded into the QR
+        // code and the copy-link button, so it must always be a real,
         // reachable URL (never window.location.href, which breaks for
         // file:// or any non-production host).
-        var pageUrl = "https://business.zedvance.com/download.html";
+        var pageUrl = "https://htmlpreview.github.io/?https://raw.githubusercontent.com/IAgbaje/CPD-Config/claude/zedvance-app-redirect-mvc3js/download.html";
 
         var linkBox = document.getElementById("link-box");
         linkBox.textContent = pageUrl;
