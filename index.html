@@ -386,8 +386,9 @@ let appState = {
   execution: '',
   oathBlock: '',
   oathUnits: [],
-  editingClauseIdx: -1,  // -1 = list mode, -99 = oath block
+  editingClauseIdx: -1,  // -1 = list mode, -99 = oath block, -98 = execution block
   dirty: false,          // true once any edit/add/remove/toggle happens
+  executionSignatories: { name1: '', name2: '' },
 };
 
 // =====================================================================
@@ -420,6 +421,43 @@ function textToSafeHtml(text) {
 }
 function hasEdits() {
   return !!appState.dirty;
+}
+
+// =====================================================================
+// EXECUTION BLOCK — parse & rebuild signatory names
+// =====================================================================
+function parseExecutionSignatories(html) {
+  const wrap = document.createElement('div');
+  wrap.innerHTML = html;
+  const names = [];
+  wrap.querySelectorAll('td').forEach(td => {
+    const style = td.getAttribute('style') || '';
+    if (/text-align:\s*center/i.test(style) && /font-weight:\s*bold/i.test(style) && /border-top/i.test(style)) {
+      const text = td.textContent.trim();
+      if (text && !/^Director/i.test(text) && !/^Witness/i.test(text) && !/^SCHEDULE/i.test(text) && text.length > 2) {
+        names.push(text);
+      }
+    }
+  });
+  return { name1: names[0] || '', name2: names[1] || '' };
+}
+
+function rebuildExecutionSignatories(html, sigs) {
+  const wrap = document.createElement('div');
+  wrap.innerHTML = html;
+  let idx = 0;
+  wrap.querySelectorAll('td').forEach(td => {
+    const style = td.getAttribute('style') || '';
+    if (/text-align:\s*center/i.test(style) && /font-weight:\s*bold/i.test(style) && /border-top/i.test(style)) {
+      const text = td.textContent.trim();
+      if (text && !/^Director/i.test(text) && !/^Witness/i.test(text) && !/^SCHEDULE/i.test(text) && text.length > 2) {
+        if (idx === 0) td.textContent = sigs.name1.toUpperCase();
+        else if (idx === 1) td.textContent = sigs.name2.toUpperCase();
+        idx++;
+      }
+    }
+  });
+  return wrap.innerHTML;
 }
 
 // =====================================================================
@@ -821,6 +859,7 @@ function loadVariant(key) {
     appState.oathUnits = [];
     appState.preamble  = doc.preamble_html || '';
     appState.execution = doc.execution_html || '';
+    appState.executionSignatories = parseExecutionSignatories(appState.execution);
     appState.oathBlock = '';
     appState.clauses = doc.clauses.map(c => {
       const tokens = parseClauseTokens(c.content_html);
@@ -926,7 +965,7 @@ function renderNavigator() {
 
   list.appendChild(makeStaticNavItem('Preamble (parties & recitals)', 'P'));
   appState.clauses.forEach((c, i) => list.appendChild(makeClauseNavItem(i)));
-  list.appendChild(makeStaticNavItem('Execution / signature block', 'E'));
+  list.appendChild(makeExecutionNavItem());
 }
 
 function makeStaticNavItem(label, badge) {
@@ -962,6 +1001,116 @@ function makeOathNavItem() {
   row.appendChild(editBtn);
 
   return row;
+}
+
+function makeExecutionNavItem() {
+  const row = document.createElement('div');
+  row.className = 'nav-item';
+
+  const badge = document.createElement('span');
+  badge.className = 'nav-num dim';
+  badge.textContent = 'E';
+  row.appendChild(badge);
+
+  const title = document.createElement('span');
+  title.className = 'nav-title italic';
+  title.textContent = 'Execution / signature block';
+  row.appendChild(title);
+
+  const editBtn = document.createElement('button');
+  editBtn.className = 'nav-edit-btn';
+  editBtn.textContent = '✏ Edit';
+  editBtn.title = 'Edit signatory names';
+  editBtn.addEventListener('click', e => { e.stopPropagation(); showExecutionEditor(); });
+  row.appendChild(editBtn);
+
+  return row;
+}
+
+function showExecutionEditor() {
+  appState.editingClauseIdx = -98;
+  document.getElementById('list-mode').style.display = 'none';
+  document.getElementById('edit-mode').style.display = 'flex';
+  document.getElementById('preview-toolbar').style.display = 'flex';
+  document.getElementById('edit-mode-heading').textContent = 'Edit: Execution Block Signatories';
+
+  // Scroll preview to execution block
+  const execEl = document.querySelector('[data-block="execution"]');
+  if (execEl) execEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+
+  buildExecutionEditorUI();
+}
+
+function buildExecutionEditorUI() {
+  const body = document.getElementById('edit-mode-body');
+  body.innerHTML = '';
+
+  const sigs = appState.executionSignatories;
+
+  // Intro
+  const intro = document.createElement('p');
+  intro.style.cssText = 'font-size:12px;color:#666;margin-bottom:16px;line-height:1.5;';
+  intro.textContent = 'Edit the Zedvance signatory names that appear in the execution / witness block. Names are automatically displayed in ALL CAPS.';
+  body.appendChild(intro);
+
+  // Signatory 1
+  const g1 = document.createElement('div');
+  g1.className = 'edit-field-group';
+  const l1 = document.createElement('div');
+  l1.className = 'edit-field-label';
+  l1.textContent = 'SIGNATORY 1';
+  g1.appendChild(l1);
+  const i1 = document.createElement('input');
+  i1.type = 'text';
+  i1.className = 'edit-title-input';
+  i1.value = sigs.name1;
+  i1.placeholder = 'e.g. ADEGOKE ORIMOLADE';
+  i1.style.textTransform = 'uppercase';
+  i1.addEventListener('input', () => {
+    sigs.name1 = i1.value.toUpperCase();
+    applyExecutionEdits();
+    markDirty();
+  });
+  g1.appendChild(i1);
+  const h1 = document.createElement('div');
+  h1.className = 'edit-var-hint';
+  h1.textContent = 'First name under the common seal (left side)';
+  g1.appendChild(h1);
+  body.appendChild(g1);
+
+  // Signatory 2
+  const g2 = document.createElement('div');
+  g2.className = 'edit-field-group';
+  const l2 = document.createElement('div');
+  l2.className = 'edit-field-label';
+  l2.textContent = 'SIGNATORY 2';
+  g2.appendChild(l2);
+  const i2 = document.createElement('input');
+  i2.type = 'text';
+  i2.className = 'edit-title-input';
+  i2.value = sigs.name2;
+  i2.placeholder = 'e.g. YEMI KEHINDE';
+  i2.style.textTransform = 'uppercase';
+  i2.addEventListener('input', () => {
+    sigs.name2 = i2.value.toUpperCase();
+    applyExecutionEdits();
+    markDirty();
+  });
+  g2.appendChild(i2);
+  const h2 = document.createElement('div');
+  h2.className = 'edit-var-hint';
+  h2.textContent = 'Second name under the common seal (right side)';
+  g2.appendChild(h2);
+  body.appendChild(g2);
+}
+
+function applyExecutionEdits() {
+  const doc = CLAUSE_REPOSITORY.documents[appState.variantKey];
+  const originalHtml = doc.execution_html || '';
+  appState.execution = rebuildExecutionSignatories(originalHtml, appState.executionSignatories);
+  // Update preview
+  const execEl = document.querySelector('[data-block="execution"]');
+  if (execEl) execEl.innerHTML = appState.execution;
 }
 
 function makeClauseNavItem(idx) {
